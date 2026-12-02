@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"sort"
 	"strings"
 	"time"
@@ -37,6 +38,7 @@ type fetchedMsg struct {
 }
 
 type detailMsg struct {
+	limited bool   // result is reduced because we lack privileges
 	kind    string // "details" or "logs"
 	id      string
 	content string
@@ -45,16 +47,22 @@ type detailMsg struct {
 
 type model struct {
 	// Docker drill-down pane (details / logs) for one container.
-	pane      bool
-	paneKind  string
-	paneID    string
-	paneTab   int    // which tab opened the pane: 0 docker, 1 services, 2 ports
-	paneScope string // systemd scope (system/user) for services
-	paneName  string
-	paneErr   error
-	paneAt    time.Time
-	paneReady bool
-	vp        viewport.Model
+	pane         bool
+	paneKind     string
+	paneID       string
+	paneProto    string // ports: tcp/udp and local address, used to re-resolve the owner under sudo
+	paneAddr     string
+	paneLimited  bool   // current result is reduced (needs root/sudo to see more)
+	paneElev     bool   // current result was fetched with sudo
+	paneDeclined bool   // user chose to stay as a normal user for this pane
+	sudoReady    bool   // sudo credentials were cached this session
+	paneTab      int    // which tab opened the pane: 0 docker, 1 services, 2 ports
+	paneScope    string // systemd scope (system/user) for services
+	paneName     string
+	paneErr      error
+	paneAt       time.Time
+	paneReady    bool
+	vp           viewport.Model
 
 	views     []*view
 	active    int
@@ -69,6 +77,7 @@ var (
 	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
 	tabStyle   = lipgloss.NewStyle().Padding(0, 2).Foreground(lipgloss.Color("245"))
 	activeTab  = tabStyle.Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("63"))
+	warnStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
 	dimStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
 )
@@ -177,6 +186,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil // stale result from a pane the user already left
 		}
 		m.paneErr, m.paneReady, m.paneAt = msg.err, true, time.Now()
+		m.paneLimited = msg.limited
+		if msg.err != nil && m.paneElev && strings.Contains(msg.err.Error(), "password is required") {
+			// sudo's cached credentials expired: fall back and offer to re-authenticate
+			m.sudoReady, m.paneElev, m.paneLimited, m.paneDeclined = false, false, true, false
+			m.paneErr = nil
+			m.vp.SetContent("The sudo session expired.")
+			return m, nil
+		}
 		if msg.err == nil {
 			m.vp.SetContent(msg.content)
 			if msg.kind == "logs" {
@@ -186,6 +203,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+
+	case sudoDoneMsg:
+		if msg.err != nil {
+			m.paneErr = fmt.Errorf("sudo authentication failed: %w", msg.err)
+			return m, nil
+		}
+		m.sudoReady, m.paneElev, m.paneReady = true, true, false
+		return m, m.paneCmd()
 
 	case tea.KeyMsg:
 		if m.pane {
@@ -247,9 +272,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func paneCmd(view int, scope, kind, id string) tea.Cmd {
+type sudoDoneMsg struct{ err error }
+
+func (m model) paneCmd() tea.Cmd {
+	view, scope, kind, id := m.paneTab, m.paneScope, m.paneKind, m.paneID
+	proto, addr, elev := m.paneProto, m.paneAddr, m.paneElev
 	return func() tea.Msg {
 		var out string
+		var limited bool
 		var err error
 		switch {
 		case view == 0 && kind == "logs":
@@ -257,13 +287,13 @@ func paneCmd(view int, scope, kind, id string) tea.Cmd {
 		case view == 0:
 			out, err = dockerDetails(id)
 		case view == 1 && kind == "logs":
-			out, err = serviceLogs(id, scope)
+			out, limited, err = serviceLogs(id, scope, elev)
 		case view == 1:
 			out, err = serviceDetails(id, scope)
 		default:
-			out, err = portDetails(id)
+			out, limited, err = portDetails(id, proto, addr, elev)
 		}
-		return detailMsg{kind: kind, id: id, content: out, err: err}
+		return detailMsg{kind: kind, id: id, content: out, limited: limited, err: err}
 	}
 }
 
@@ -281,11 +311,14 @@ func (m model) openPane(kind string) (tea.Model, tea.Cmd) {
 		m.paneID, m.paneName, m.paneScope = row[0], row[0], row[1]
 	case 2: // ports: PROTO, LOCAL ADDRESS, PID, PROCESS
 		m.paneID, m.paneName = row[2], row[3]+"  "+row[1]
+		m.paneProto, m.paneAddr = row[0], row[1]
 	}
 	m.pane, m.paneKind = true, kind
 	m.paneErr, m.paneReady = nil, false
+	m.paneLimited, m.paneDeclined = false, false
+	m.paneElev = m.sudoReady // reuse sudo if the user already authorised it this session
 	m.vp.SetContent("")
-	return m, paneCmd(m.paneTab, m.paneScope, kind, m.paneID)
+	return m, m.paneCmd()
 }
 
 func (m model) updatePane(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -298,22 +331,44 @@ func (m model) updatePane(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "d", "enter":
 		if m.paneKind != "details" {
 			m.paneKind, m.paneReady = "details", false
-			return m, paneCmd(m.paneTab, m.paneScope, "details", m.paneID)
+			return m, m.paneCmd()
 		}
 		return m, nil
 	case "L", "l":
 		if m.paneKind != "logs" && m.paneTab != 2 {
 			m.paneKind, m.paneReady = "logs", false
-			return m, paneCmd(m.paneTab, m.paneScope, "logs", m.paneID)
+			return m, m.paneCmd()
 		}
 		return m, nil
 	case "r":
 		m.paneReady = false
-		return m, paneCmd(m.paneTab, m.paneScope, m.paneKind, m.paneID)
+		return m, m.paneCmd()
+	case "s":
+		if !m.paneLimited || m.paneElev || isRoot() {
+			return m, nil
+		}
+		if m.sudoReady {
+			m.paneElev, m.paneReady = true, false
+			return m, m.paneCmd()
+		}
+		// Hand the terminal to `sudo -v` so it can ask for the password, then resume.
+		return m, tea.ExecProcess(exec.Command("sudo", "-v"), func(err error) tea.Msg { return sudoDoneMsg{err} })
+	case "n":
+		if m.paneLimited && !m.paneElev {
+			m.paneDeclined = true
+		}
+		return m, nil
 	}
 	var cmd tea.Cmd
 	m.vp, cmd = m.vp.Update(msg)
 	return m, cmd
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (m model) paneView() string {
@@ -333,7 +388,26 @@ func (m model) paneView() string {
 		head += label("Logs", "L", m.paneKind == "logs")
 	}
 
-	body := m.vp.View()
+	if m.paneElev && m.paneTab != 0 {
+		head += "  " + warnStyle.Render("[sudo]")
+	}
+
+	// Offer privilege escalation when this view is reduced for a normal user.
+	banner := ""
+	if m.paneLimited && !m.paneElev && !isRoot() {
+		if m.paneDeclined {
+			banner = dimStyle.Render("Viewing as a normal user. Press s to use sudo for more details.")
+		} else {
+			banner = warnStyle.Render("Access: normal user or sudo?") + "\n" +
+				"Some details are hidden from a normal user. With root/sudo you can see more\n" +
+				"(owning process, full journal).  " + warnStyle.Render("[s]") + " continue with sudo   " +
+				warnStyle.Render("[n]") + " stay as normal user"
+		}
+	}
+	vp := m.vp
+	vp.Height = max(m.h-5-strings.Count(banner, "\n")-btoi(banner != ""), 3)
+
+	body := vp.View()
 	status := dimStyle.Render("loading…")
 	switch {
 	case m.paneErr != nil:
@@ -342,7 +416,11 @@ func (m model) paneView() string {
 		status = dimStyle.Render(fmt.Sprintf("last refreshed at %s • %3.f%%", m.paneAt.Format("15:04:05"), m.vp.ScrollPercent()*100))
 	}
 	help := dimStyle.Render("↑↓/pgup/pgdn scroll • d details • L logs (last 500 lines, not for ports) • r refresh • esc back")
-	return strings.Join([]string{head, "", body, status, help}, "\n")
+	parts := []string{head, "", body}
+	if banner != "" {
+		parts = append(parts, banner)
+	}
+	return strings.Join(append(parts, status, help), "\n")
 }
 
 func (m model) switchTo(i int) (tea.Model, tea.Cmd) {
@@ -391,7 +469,7 @@ func (m model) View() string {
 	help := dimStyle.Render("tab/1-3 switch • s source (services) • enter details • L logs • ↑↓ move • / filter • esc clear • r refresh (manual only) • q quit")
 
 	return strings.Join([]string{
-		titleStyle.Render("bg-ser-tui") + "  " + lipgloss.JoinHorizontal(lipgloss.Top, tabs...),
+		titleStyle.Render("bg-ser-tui") + " " + dimStyle.Render("["+whoami()+"]") + "  " + lipgloss.JoinHorizontal(lipgloss.Top, tabs...),
 		"",
 		m.table.View(),
 		filter,
@@ -420,4 +498,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func whoami() string {
+	if isRoot() {
+		return "root"
+	}
+	return "normal user"
 }

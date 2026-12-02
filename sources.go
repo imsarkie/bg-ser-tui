@@ -197,8 +197,22 @@ func fetchServices() ([][]string, error) {
 
 var procRe = regexp.MustCompile(`\("([^"]+)",pid=(\d+)`)
 
-func fetchPorts() ([][]string, error) {
-	out, err := run("ss", "-H", "-ltnup")
+func fetchPorts() ([][]string, error) { return fetchPortsWith(false) }
+
+// priv wraps a command in non-interactive sudo when elev is set. `-n` makes it
+// fail fast instead of prompting (the TUI authenticates beforehand with `sudo -v`).
+func priv(elev bool, name string, args ...string) (string, []string) {
+	if elev {
+		return "sudo", append([]string{"-n", name}, args...)
+	}
+	return name, args
+}
+
+func isRoot() bool { return os.Geteuid() == 0 }
+
+func fetchPortsWith(elev bool) ([][]string, error) {
+	n, a := priv(elev, "ss", "-H", "-ltnup")
+	out, err := run(n, a...)
 	if err != nil {
 		return nil, err
 	}
@@ -379,43 +393,73 @@ func serviceDetails(unit, scope string) (string, error) {
 	return combined(5*time.Second, "systemctl", scopeFlag(scope), "status", unit, "--no-pager", "--full", "--lines=0")
 }
 
-func serviceLogs(unit, scope string) (string, error) {
-	out, err := combined(10*time.Second, "journalctl", scopeFlag(scope), "-u", unit, "-n", "500", "--no-pager", "-o", "short-iso")
-	if err == nil && out == "" {
-		return "(no log output)", nil
+// serviceLogs returns journal lines for a unit. limited reports that the
+// journal could not be fully read as this user (root/sudo would show more).
+func serviceLogs(unit, scope string, elev bool) (out string, limited bool, err error) {
+	args := []string{scopeFlag(scope), "-u", unit, "-n", "500", "--no-pager", "-o", "short-iso"}
+	// Elevation only applies to the system journal; `sudo journalctl --user` would
+	// target root's session, not yours.
+	n, a := priv(elev && scope == "system", "journalctl", args...)
+	out, err = combined(10*time.Second, n, a...)
+	if err != nil {
+		return "", false, err
 	}
-	return out, err
+	limited = strings.Contains(out, "insufficient permissions") || strings.Contains(out, "not seeing messages from")
+	if out == "" {
+		out = "(no log output)"
+	}
+	return out, limited && scope == "system", nil
 }
 
-// portDetails describes the process behind a listening socket.
-func portDetails(pid string) (string, error) {
+// portDetails describes the process behind a listening socket. limited reports
+// that the owner was hidden from this user (root/sudo would reveal it).
+func portDetails(pid, proto, addr string, elev bool) (out string, limited bool, err error) {
+	rows, _ := fetchPortsWith(elev)
 	if pid == "" || pid == "-" {
-		return "Process details are hidden for this socket.\n\n" +
-			"It is owned by another user (often root) or by the kernel.\n" +
-			"Run the app with sudo to see the owning process.", nil
+		for _, r := range rows { // re-resolve the owner, now possibly with elevated rights
+			if r[0] == proto && r[1] == addr && r[2] != "-" {
+				pid = r[2]
+				break
+			}
+		}
 	}
+	if pid == "" || pid == "-" {
+		if isRoot() || elev {
+			return "No owning process found.\n\nThe socket is held by the kernel or the process just exited.", false, nil
+		}
+		return "Process details are hidden for this socket.\n\n" +
+			"It is owned by another user (often root, e.g. Docker's proxy) or by the kernel.", true, nil
+	}
+
 	var b strings.Builder
-	ps, err := combined(5*time.Second, "ps", "-p", pid, "-o", "pid,ppid,user,stat,etime,%cpu,%mem,rss,args", "--cols", "4000")
+	n, a := priv(elev, "ps", "-p", pid, "-o", "pid,ppid,user,stat,etime,%cpu,%mem,rss,args", "--cols", "4000")
+	ps, err := combined(5*time.Second, n, a...)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	b.WriteString(ps + "\n\n")
 	for _, l := range []string{"exe", "cwd"} {
-		if p, err := os.Readlink("/proc/" + pid + "/" + l); err == nil {
-			fmt.Fprintf(&b, "%-6s %s\n", l+":", p)
+		path := "/proc/" + pid + "/" + l
+		if elev {
+			if v, err := run("sudo", "-n", "readlink", path); err == nil {
+				fmt.Fprintf(&b, "%-6s %s\n", l+":", strings.TrimSpace(v))
+			}
+		} else if v, err := os.Readlink(path); err == nil {
+			fmt.Fprintf(&b, "%-6s %s\n", l+":", v)
+		} else {
+			limited = true // other user's process: exe/cwd are unreadable
 		}
 	}
-	rows, _ := fetchPorts()
 	b.WriteString("\nListening sockets for this process:\n")
-	n := 0
+	n2 := 0
 	for _, r := range rows {
 		if r[2] == pid {
 			fmt.Fprintf(&b, "  %-4s %s\n", r[0], r[1])
-			n++
+			n2++
 		}
 	}
-	if n == 0 {
+	if n2 == 0 {
 		b.WriteString("  none found\n")
 	}
-	return b.String(), nil
+	return b.String(), limited && !isRoot(), nil
 }
